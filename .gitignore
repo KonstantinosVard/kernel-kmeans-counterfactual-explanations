@@ -1,0 +1,6 @@
+\__pycache__
+kmeans/.git
+kmeans/.gitignore
+
+kmeans/Datasets
+kmeans/Graphs
