@@ -83,13 +83,14 @@ class KernelKMeansCFE:
     def _log_constraint(self, z, s, t, c_eps):
         ls, lt = self._log_kbar(z, s), self._log_kbar(z, t)
         if c_eps >= 0:
-            return ls - np.log(np.exp(lt) + c_eps)
-        return lt - np.log(np.exp(ls) - c_eps)
+            log_c = np.log(c_eps) if c_eps > 0 else -np.inf
+            return ls - np.logaddexp(lt, log_c)
+        return lt - np.logaddexp(ls, np.log(-c_eps))
 
     # --- cluster assignment ---------------------------------------------
     def assign(self, z, exclude=()):
         """Nearest cluster in feature space; ``exclude`` skips clusters."""
-        cands = [c for c in self.clusters if c not in exclude] or list(self.clusters)
+        cands = [c for c in self.clusters if c not in exclude]
         kzz = self.k(z, z)
         dists = {c: kzz - 2 * self._kbar(z, c) + self._within(c) for c in cands}
         return min(dists, key=dists.get)
@@ -207,17 +208,24 @@ class CosineCFE(KernelKMeansCFE):
 
         # component along the boundary normal: fixes the constraint
         z_par = ((c_eps - y_fix @ v[fix]) / v_f_norm) * v_hat
+        remaining = np.sqrt(max(0.0, R2 - z_par @ z_par))
+
         # orthogonal component: stay as close to the factual as the radius allows
         y_perp = y_f - (y_f @ v_hat) * v_hat
         y_perp_norm = np.linalg.norm(y_perp)
-        remaining = np.sqrt(max(0.0, R2 - z_par @ z_par))
-        z_perp = remaining * (y_perp / y_perp_norm) if y_perp_norm > 0 else 0.0 * y_f
+        if y_perp_norm > 0:
+            perp = y_perp / y_perp_norm
+        else:                                          # factual lies along v_hat
+            basis = np.zeros_like(v_hat)
+            basis[np.argmin(np.abs(v_hat))] = 1.0
+            perp = basis - (basis @ v_hat) * v_hat
+            perp /= np.linalg.norm(perp)
+        z_perp = remaining * perp
 
         z_tilde = yn.copy()
         z_tilde[act] = z_par + z_perp
         z_tilde[fix] = y_fix
         return np.linalg.norm(y) * z_tilde             # restore factual magnitude
-
 
 class RBFCFE(KernelKMeansCFE):
     """k(a, b) = exp(-gamma ||a - b||^2); objective reduces to squared L2."""
@@ -255,7 +263,8 @@ class LaplacianCFE(KernelKMeansCFE):
         return -self.gamma * np.abs(Xc - z).sum(1)
 
     def _objective(self, z, y):
-        return np.sum(np.log(np.cosh(y - z)))          # smooth stand-in for ||y-z||_1
+        d = np.abs(y - z)
+        return np.sum(d + np.logaddexp(0.0, -2.0 * d) - np.log(2.0))
 
     def _constraint(self, z, s, t, c_eps):
         return self._log_constraint(z, s, t, c_eps)
