@@ -1,36 +1,17 @@
-"""Counterfactual explanations (CFEs) for kernel k-means.
-
-Given a factual point ``y`` assigned to a source cluster, find the closest point
-(in feature space) that gets reassigned to a chosen target cluster. Two knobs:
-
-    eps  in [0, 1]  plausibility: 0 sits on the decision boundary (max proximity),
-                    1 pushes fully toward the target cluster (max plausibility).
-    mask in {0,1}^d actionability: 1 = feature may change, 0 = frozen at y.
-
-The constraint set, the constant c_eps, cluster assignment, the SLSQP solve and
-the multi-cluster search are shared in the base class. Each kernel subclass only
-supplies its kernel function plus whatever simplification it admits:
-
-    Linear, Cosine   -> closed form (override ``_solve_pair``)
-    RBF, Laplacian   -> distance objective + log-domain constraint
-    Polynomial       -> nothing extra; the generic objective/constraint suffice
-"""
-
 import numpy as np
 from scipy.optimize import minimize
 
 
 class KernelKMeansCFE:
-    """Base CFE generator. Subclass and implement ``_pair``."""
+    """Base CFE generator."""
 
     def __init__(self, X, labels):
         self.X = np.asarray(X, dtype=float)
         self.labels = np.asarray(labels)
-        self.clusters = {c: np.where(self.labels == c)[0]
-                         for c in np.unique(self.labels)}
+        self.clusters = {c: np.where(self.labels == c)[0] for c in np.unique(self.labels)}
         self._within_cache = {}
 
-    # --- kernel: override this ------------------------------------------
+    # kernel functions
     def _pair(self, A, B):
         """Kernel matrix between rows of A and rows of B -> (len(A), len(B))."""
         raise NotImplementedError
@@ -38,44 +19,44 @@ class KernelKMeansCFE:
     def k(self, a, b):
         return float(self._pair(a[None, :], b[None, :])[0, 0])
 
-    # --- constraint-set building blocks ---------------------------------
+    # constraint helper functions 
     def _kbar(self, z, c):
-        """Mean kernel similarity between z and cluster c (Eq. kbar)."""
+        """Mean kernel similarity between z and cluster c."""
         return self._pair(z[None, :], self.X[self.clusters[c]]).mean()
 
     def _within(self, c):
-        """Mean within-cluster similarity (1/|C|^2) sum k(x_j, x_l), cached."""
+        """Mean within-cluster similarity, cached."""
         if c not in self._within_cache:
             idx = self.clusters[c]
             self._within_cache[c] = self._pair(self.X[idx], self.X[idx]).mean()
         return self._within_cache[c]
 
     def _center_dist_sq(self, s, t):
-        """||m_s - m_t||^2 in feature space (Eq. center_distance)."""
-        cross = self._pair(self.X[self.clusters[s]],
-                           self.X[self.clusters[t]]).mean()
+        """Cluster center distance in feature space."""
+
+        cross = self._pair(self.X[self.clusters[s]], self.X[self.clusters[t]]).mean()
         return self._within(s) + self._within(t) - 2 * cross
 
     def _c_eps(self, s, t, eps):
         d_eps = eps * self._center_dist_sq(s, t)
         return 0.5 * (self._within(s) - self._within(t) - d_eps)
 
-    # --- objective & constraint: override per kernel as needed ----------
+    # objective & constraint
     def _objective(self, z, y):
-        """Generic J(z) = k(z, z) - 2 k(y, z) (Eq. kernel_objective)."""
+        """Generic J(z) = k(z, z) - 2 k(y, z)."""
         return self.k(z, z) - 2 * self.k(y, z)
 
     def _constraint(self, z, s, t, c_eps):
         """Generic g(z) = kbar_t(z) - kbar_s(z) + c_eps = 0."""
         return self._kbar(z, t) - self._kbar(z, s) + c_eps
 
-    # --- log-domain constraint (only for exponential kernels) -----------
+    # log-domain constraint (only for exponential kernels)
     def _E(self, z, Xc):
         """Exponent of an exp-kernel between z and rows of Xc. Override."""
         raise NotImplementedError
 
     def _log_kbar(self, z, c):
-        """log kbar_C(z) via the log-sum-exp trick (numerically stable)."""
+        """log kbar_C(z) via the log-sum-exp trick."""
         E = self._E(z, self.X[self.clusters[c]])
         m = E.max()
         return m + np.log(np.exp(E - m).sum()) - np.log(len(E))
@@ -87,20 +68,20 @@ class KernelKMeansCFE:
             return ls - np.logaddexp(lt, log_c)
         return lt - np.logaddexp(ls, np.log(-c_eps))
 
-    # --- cluster assignment ---------------------------------------------
+    # cluster assignment 
     def assign(self, z, exclude=()):
-        """Nearest cluster in feature space; ``exclude`` skips clusters."""
+        """Nearest cluster in feature space; `exclude` skips visitied clusters."""
         cands = [c for c in self.clusters if c not in exclude]
         kzz = self.k(z, z)
         dists = {c: kzz - 2 * self._kbar(z, c) + self._within(c) for c in cands}
         return min(dists, key=dists.get)
 
-    # --- single source->target solve (override for closed form) ---------
+    # single source->target solve (override for closed form)
     def _solve_pair(self, y, s, t, eps, mask):
         c_eps = self._c_eps(s, t, eps)
         act = np.where(mask == 1)[0]
 
-        def expand(zf):                 # scatter actionable coords back into y
+        def expand(zf): # scatter actionable coords back into y
             z = y.copy()
             z[act] = zf
             return z
@@ -117,9 +98,9 @@ class KernelKMeansCFE:
 
     def _summary(self, y, z, source, target, eps):
         """Package a CFE and its quality metrics into a dict."""
-        feat_sq = self.k(y, y) + self.k(z, z) - 2 * self.k(y, z)   # ||phi(y)-phi(z)||^2
+        feat_sq = self.k(y, y) + self.k(z, z) - 2 * self.k(y, z) # ||phi(y)-phi(z)||^2
         c_eps = self._c_eps(source, target, eps)
-        violation = self._kbar(z, target) - self._kbar(z, source) + c_eps  # generic g(z)
+        violation = self._kbar(z, target) - self._kbar(z, source) + c_eps # generic g(z)
         return {
             "original": y.copy(),
             "counterfactual": z,
@@ -131,7 +112,7 @@ class KernelKMeansCFE:
 
 
 
-    # --- public API: Algorithm 1 (multi-cluster search) -----------------
+    # public API: multi-cluster algorithm
     def generate(self, y, target, eps=0.0, mask=None):
         """Return a CFE for factual ``y`` reassigned to ``target``.
 
@@ -144,12 +125,12 @@ class KernelKMeansCFE:
         z = y.copy()
         current = self.assign(z)
         visited = set()
-        source = current                                # source cluster of the last solve
+        source = current # source cluster of the last solve
         while current != target:
             visited.add(current)
             source = current
             z = self._solve_pair(z, current, target, eps, mask)
-            current = self.assign(z, exclude=visited)   # nearest unvisited cluster
+            current = self.assign(z, exclude=visited) # nearest unvisited cluster
         return self._summary(y, z, source, target, eps)
         
 
@@ -163,13 +144,15 @@ class LinearCFE(KernelKMeansCFE):
         return self.X[self.clusters[c]].mean(0)
 
     def _solve_pair(self, y, s, t, eps, mask):
-        c_eps = self._c_eps(s, t, eps)
-        v = self._center(s) - self._center(t)          # boundary normal m_s - m_t
         act = np.where(mask == 1)[0]
         fix = np.where(mask == 0)[0]
+
+        c_eps = self._c_eps(s, t, eps)
+        v = self._center(s) - self._center(t) # boundary normal m_s - m_t
         v_f, y_f = v[act], y[act]
         rhs = c_eps - y[fix] @ v[fix]
         z_f = y_f - ((y_f @ v_f - rhs) / (v_f @ v_f)) * v_f   # orthogonal projection
+
         z = y.copy()
         z[act] = z_f
         return z
@@ -195,16 +178,17 @@ class CosineCFE(KernelKMeansCFE):
         return self.X[self.clusters[c]].mean(0)
 
     def _solve_pair(self, y, s, t, eps, mask):
-        c_eps = self._c_eps(s, t, eps)
-        yn = y / np.linalg.norm(y)                     # normalised factual (tilde y)
-        v = self._center(s) - self._center(t)
         act = np.where(mask == 1)[0]
         fix = np.where(mask == 0)[0]
+
+        c_eps = self._c_eps(s, t, eps)
+        yn = y / np.linalg.norm(y) # normalised factual (tilde y)
+        v = self._center(s) - self._center(t)
 
         v_f, y_f, y_fix = v[act], yn[act], yn[fix]
         v_f_norm = np.linalg.norm(v_f)
         v_hat = v_f / v_f_norm
-        R2 = 1.0 - y_fix @ y_fix                        # radius^2 of the sub-sphere
+        R2 = 1.0 - y_fix @ y_fix # radius^2 of the sub-sphere
 
         # component along the boundary normal: fixes the constraint
         z_par = ((c_eps - y_fix @ v[fix]) / v_f_norm) * v_hat
@@ -215,7 +199,7 @@ class CosineCFE(KernelKMeansCFE):
         y_perp_norm = np.linalg.norm(y_perp)
         if y_perp_norm > 0:
             perp = y_perp / y_perp_norm
-        else:                                          # factual lies along v_hat
+        else: # factual lies along v_hat
             basis = np.zeros_like(v_hat)
             basis[np.argmin(np.abs(v_hat))] = 1.0
             perp = basis - (basis @ v_hat) * v_hat
@@ -225,7 +209,7 @@ class CosineCFE(KernelKMeansCFE):
         z_tilde = yn.copy()
         z_tilde[act] = z_par + z_perp
         z_tilde[fix] = y_fix
-        return np.linalg.norm(y) * z_tilde             # restore factual magnitude
+        return np.linalg.norm(y) * z_tilde # restore factual magnitude
 
 class RBFCFE(KernelKMeansCFE):
     """k(a, b) = exp(-gamma ||a - b||^2); objective reduces to squared L2."""
@@ -242,7 +226,7 @@ class RBFCFE(KernelKMeansCFE):
         return -self.gamma * ((Xc - z) ** 2).sum(1)
 
     def _objective(self, z, y):
-        return np.sum((y - z) ** 2)                    # max k(y,z) <=> min ||y-z||^2
+        return np.sum((y - z) ** 2)
 
     def _constraint(self, z, s, t, c_eps):
         return self._log_constraint(z, s, t, c_eps)
@@ -290,14 +274,13 @@ KERNELS = {
 }
 
 class KernelCFE:
-    """Public entry point: choose the kernel by name, forget the subclass.
+    """Public entry point.
 
         cfe = KernelCFE(X, labels, kernel="rbf", gamma=0.5)
         z = cfe.generate(y, target=1, eps=0.3, mask=[1, 1, 0])
 
-    Extra keyword arguments go straight to the chosen kernel (e.g. ``gamma``
-    for rbf/laplacian; ``gamma``, ``c0``, ``degree`` for polynomial). The
-    underlying model is available as ``.model`` for its other methods.
+    Extra keyword arguments go straight to the chosen kernel (e.g. `gamma`
+    for rbf/laplacian; `gamma`, `c0`, `degree` for polynomial).
     """
 
     def __init__(self, X, labels, kernel="rbf", **kwargs):
@@ -311,6 +294,6 @@ class KernelCFE:
         return self.model.generate(y, target, eps=eps, mask=mask)
 
     def generate_cluster(self, source, target, eps=0.0, mask=None):
-        """CFEs for every point in ``source``, each reassigned to ``target``."""
+        """CFEs for every point in `source`, each reassigned to `target`."""
         idx = self.model.clusters[source]
         return [self.generate(self.X[i], target, eps=eps, mask=mask) for i in idx]
