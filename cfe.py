@@ -92,6 +92,7 @@ class KernelKMeansCFE:
             method="SLSQP",
             constraints=[{"type": "eq",
                           "fun": lambda zf: self._constraint(expand(zf), s, t, c_eps)}],
+            options={"maxiter": 1000, "ftol": 1e-6,},      
         )
         return expand(res.x)
 
